@@ -9,10 +9,12 @@
 #include <zephyr/device.h>
 #include <drivers/behavior.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 #include <zmk/behavior.h>
 
 #include <zmk/endpoints.h>
 #include <zmk/event_manager.h>
+#include <zmk/events/caps_word_state_changed.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/keycode_state_changed.h>
 #include <zmk/events/modifiers_state_changed.h>
@@ -21,6 +23,8 @@
 #include <zmk/keymap.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+
+ZMK_EVENT_IMPL(zmk_caps_word_state_changed);
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 
@@ -37,32 +41,29 @@ struct behavior_caps_word_config {
 };
 
 struct behavior_caps_word_data {
-    bool active;
+    atomic_t active;
 };
 
-static void activate_caps_word(const struct device *dev) {
-    struct behavior_caps_word_data *data = dev->data;
+bool zmk_caps_word_is_active(const struct device *dev) {
+    const struct behavior_caps_word_data *data = dev->data;
 
-    data->active = true;
+    return atomic_get(&data->active) != 0;
 }
 
-static void deactivate_caps_word(const struct device *dev) {
+static void set_caps_word_active(const struct device *dev, bool active) {
     struct behavior_caps_word_data *data = dev->data;
 
-    data->active = false;
+    atomic_set(&data->active, active);
+    LOG_DBG("Active: %d", active);
+    raise_zmk_caps_word_state_changed(
+        (struct zmk_caps_word_state_changed){.behavior = dev, .active = active});
 }
 
 static int on_caps_word_binding_pressed(struct zmk_behavior_binding *binding,
                                         struct zmk_behavior_binding_event event) {
     const struct device *dev = zmk_behavior_get_binding(binding->behavior_dev);
-    struct behavior_caps_word_data *data = dev->data;
 
-    if (data->active) {
-        deactivate_caps_word(dev);
-    } else {
-        activate_caps_word(dev);
-    }
-
+    set_caps_word_active(dev, !zmk_caps_word_is_active(dev));
     return ZMK_BEHAVIOR_OPAQUE;
 }
 
@@ -136,8 +137,7 @@ static int caps_word_keycode_state_changed_listener(const zmk_event_t *eh) {
     for (int i = 0; i < ARRAY_SIZE(devs); i++) {
         const struct device *dev = devs[i];
 
-        struct behavior_caps_word_data *data = dev->data;
-        if (!data->active) {
+        if (!zmk_caps_word_is_active(dev)) {
             continue;
         }
 
@@ -150,7 +150,7 @@ static int caps_word_keycode_state_changed_listener(const zmk_event_t *eh) {
             !caps_word_is_caps_includelist(config, ev->usage_page, ev->keycode,
                                            ev->implicit_modifiers)) {
             LOG_DBG("Deactivating caps_word for 0x%02X - 0x%02X", ev->usage_page, ev->keycode);
-            deactivate_caps_word(dev);
+            set_caps_word_active(dev, false);
         }
     }
 
@@ -165,7 +165,7 @@ static int caps_word_keycode_state_changed_listener(const zmk_event_t *eh) {
 #define BREAK_ITEM(i, n) PARSE_BREAK(DT_INST_PROP_BY_IDX(n, continue_list, i))
 
 #define KP_INST(n)                                                                                 \
-    static struct behavior_caps_word_data behavior_caps_word_data_##n = {.active = false};         \
+    static struct behavior_caps_word_data behavior_caps_word_data_##n;                             \
     static const struct behavior_caps_word_config behavior_caps_word_config_##n = {                \
         .mods = DT_INST_PROP_OR(n, mods, MOD_LSFT),                                                \
         .continuations = {LISTIFY(DT_INST_PROP_LEN(n, continue_list), BREAK_ITEM, (, ), n)},       \
